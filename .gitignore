@@ -1,0 +1,29 @@
+# IDEs
+.idea/
+.vscode/
+*.iml
+
+# Flutter / Dart
+**/.dart_tool/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+**/build/
+**/coverage/
+**/android/local.properties
+**/android/.gradle/
+**/ios/Flutter/Generated.xcconfig
+**/ios/Pods/
+
+# Runtime configuration — never commit real values (see Flutter App/env/env.example.json)
+**/env/env.json
+.env
+
+# Python / backend
+__pycache__/
+*.pyc
+.venv/
+backend/runs/
+backend/*.pt
+
+# Unused Firebase config left over from the hackathon build (not referenced by Gradle)
+**/google-services.json

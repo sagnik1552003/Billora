@@ -1,0 +1,36 @@
+name: billora
+description: "Billora — digital khata, inventory and camera-assisted billing for small shopkeepers."
+publish_to: 'none'
+
+version: 2.0.0+2
+
+environment:
+  sdk: ^3.5.0
+
+# Every runtime dependency is justified in decisions.md (ADR-013).
+dependencies:
+  flutter:
+    sdk: flutter
+
+  flutter_riverpod: ^2.6.1   # state management + dependency injection (ADR-002)
+  go_router: ^14.6.2         # declarative routing, tab shell (ADR-005)
+  hive: ^2.2.3               # on-device storage for customers + inventory (ADR-017)
+  hive_flutter: ^1.1.0       # Hive.initFlutter: app-documents path on each platform
+  http: ^1.2.2               # Flask detection API (was used but undeclared)
+  camera: ^0.11.0+2          # item capture
+  archive: ^3.6.1            # zip payload expected by the Flask /predict contract
+  url_launcher: ^6.3.0       # SMS due reminders
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/logo/
+    # One-time Supabase import (ADR-017): customerpage.json / newitems.json.
+    # Contains customer data — never commit it; delete after the first launch.
+    - assets/seed/
