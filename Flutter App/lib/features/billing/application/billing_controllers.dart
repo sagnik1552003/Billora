@@ -38,17 +38,41 @@ final cartControllerProvider =
 
 // ─── Scan ───────────────────────────────────────────────────────────────────
 
+/// One captured photo and what the detection server said about it.
+@immutable
+class ScanPhoto {
+  const ScanPhoto(
+      {required this.id, required this.file, this.result, this.error});
+
+  /// Identifies the photo while its upload is running, when its position in
+  /// the list can still change.
+  final int id;
+  final XFile file;
+  final DetectionResult? result;
+  final Object? error;
+
+  bool get isIdentifying => result == null && error == null;
+}
+
 @immutable
 class ScanState {
   const ScanState(
       {this.photos = const [], this.isDetecting = false, this.error});
 
-  final List<XFile> photos;
+  final List<ScanPhoto> photos;
+
+  /// The cashier tapped Continue and is waiting for the last results.
   final bool isDetecting;
   final Object? error;
 
+  int get identifyingCount => photos.where((p) => p.isIdentifying).length;
+
+  /// The error to show: from Continue, or else from the first failed photo.
+  Object? get visibleError =>
+      error ?? photos.map((p) => p.error).nonNulls.firstOrNull;
+
   ScanState copyWith(
-          {List<XFile>? photos,
+          {List<ScanPhoto>? photos,
           bool? isDetecting,
           Object? error,
           bool clearError = false}) =>
@@ -59,51 +83,108 @@ class ScanState {
       );
 }
 
-/// Photos captured in this scan session and the upload status.
+/// Photos captured in this scan session and their detection results.
+///
+/// Each photo is sent as soon as it's taken, so the first ones are usually
+/// identified while the cashier is still photographing the rest.
 ///
 /// Auto-disposed: leaving the scan screen discards half-finished captures.
 /// The `CameraController` itself is *not* here — it's a platform resource
 /// bound to the widget's lifecycle and app pause/resume, so it lives in the
 /// scan screen's `State`.
 class ScanController extends AutoDisposeNotifier<ScanState> {
+  /// Photo id → its latest detection request. These never complete with an
+  /// error; failures are stored on the [ScanPhoto].
+  final _requests = <int, Future<void>>{};
+  int _nextId = 0;
+  bool _disposed = false;
+
   @override
-  ScanState build() => const ScanState();
+  ScanState build() {
+    _disposed = false;
+    ref.onDispose(() => _disposed = true);
+    return const ScanState();
+  }
 
-  void addPhoto(XFile photo) => state =
-      state.copyWith(photos: [...state.photos, photo], clearError: true);
+  void addPhoto(XFile file) {
+    final photo = ScanPhoto(id: _nextId++, file: file);
+    state = state.copyWith(photos: [...state.photos, photo], clearError: true);
+    _requests[photo.id] = _identify(photo);
+  }
 
-  void removePhoto(int index) => state = state.copyWith(
-      photos: [...state.photos]..removeAt(index), clearError: true);
+  /// A result that arrives after its photo was removed is ignored.
+  void removePhoto(int id) => state = state.copyWith(photos: [
+        for (final p in state.photos)
+          if (p.id != id) p
+      ], clearError: true);
 
-  /// Uploads the photos, matches detections against inventory and loads the
-  /// cart. Returns true when the caller should navigate to checkout.
+  Future<void> _identify(ScanPhoto photo) async {
+    final repository = ref.read(detectionRepositoryProvider);
+    try {
+      final payload = ImagePayload(
+          fileName: photo.file.name, bytes: await photo.file.readAsBytes());
+      final result = await repository.detect([payload]);
+      _replace(ScanPhoto(id: photo.id, file: photo.file, result: result));
+    } catch (e) {
+      _replace(ScanPhoto(id: photo.id, file: photo.file, error: e));
+    }
+  }
+
+  void _replace(ScanPhoto updated) {
+    if (_disposed) return; // the cashier closed the scanner
+    state = state.copyWith(photos: [
+      for (final p in state.photos) p.id == updated.id ? updated : p,
+    ]);
+  }
+
+  /// Waits for the photos still being identified (re-sending any that
+  /// failed), then loads all the results into the cart. Returns true when
+  /// the caller should navigate to checkout.
   Future<bool> detect() async {
     if (state.isDetecting) return false;
     state = state.copyWith(isDetecting: true, clearError: true);
     try {
-      // Start loading inventory (usually already cached) while the upload
-      // runs. `ignore()` only prevents an "unhandled error" report if the
-      // upload fails first; awaiting below still surfaces the error.
+      if (state.photos.isEmpty) {
+        throw const ValidationException('Take at least one photo first.');
+      }
+      // Usually already cached. `ignore()` only prevents an "unhandled
+      // error" report if a photo fails first; awaiting below still
+      // surfaces the error.
       final inventoryFuture = ref.read(inventoryControllerProvider.future)
         ..ignore();
-      final payloads = [
-        for (final photo in state.photos)
-          ImagePayload(fileName: photo.name, bytes: await photo.readAsBytes()),
-      ];
-      final result =
-          await ref.read(detectionRepositoryProvider).detect(payloads);
-      final inventory = await inventoryFuture;
+
+      for (final photo in state.photos) {
+        if (photo.error == null) continue;
+        final retry = ScanPhoto(id: photo.id, file: photo.file);
+        _replace(retry);
+        _requests[photo.id] = _identify(retry);
+      }
+      // A loop, because a photo captured just before Continue was tapped
+      // can still be added while waiting.
+      while (!_disposed && state.identifyingCount > 0) {
+        await Future.wait([for (final p in state.photos) _requests[p.id]!]);
+      }
+      if (_disposed) return false;
+
+      final photos = state.photos;
+      for (final photo in photos) {
+        if (photo.error case final error?) throw error;
+      }
+      final result = DetectionResult.merge([for (final p in photos) p.result!]);
       if (result.isEmpty) {
         throw const ValidationException(
             'No products were recognised. Try a closer, well-lit photo.');
       }
+      final inventory = await inventoryFuture;
+      if (_disposed) return false;
       ref
           .read(cartControllerProvider.notifier)
           .loadDetections(result, inventory);
+      _requests.clear();
       state = const ScanState();
       return true;
     } catch (e) {
-      state = state.copyWith(isDetecting: false, error: e);
+      if (!_disposed) state = state.copyWith(isDetecting: false, error: e);
       return false;
     }
   }

@@ -85,7 +85,7 @@ Flutter App/
 │       ├── object_detection/         # detection API client (detect + catalogue), DetectionResult
 │       ├── billing/                  # Cart, scan/cart/checkout controllers, camera & checkout UI
 │       └── dashboard/                # derived metrics and insights
-├── test/                             # 85 unit + widget tests (+ opt-in screenshot renderer)
+├── test/                             # 89 unit + widget tests (+ opt-in screenshot renderer)
 └── env/env.example.json              # configuration template
 backend/
 ├── server.py                         # FastAPI + YOLOv8 /predict and /classes
@@ -105,7 +105,7 @@ Riverpod, chosen for shared, cached async state with dependency injection built 
 | Customers, inventory | keep-alive `AsyncNotifier`s — read once from Hive, shared by dashboard, tabs and checkout |
 | Khata totals, top debtors | `khataSummaryProvider` — **derived**, never stored |
 | Bill under construction | `CartController` → immutable `Cart` value |
-| Captured photos, upload status | `ScanController` (auto-disposed with the scan screen) |
+| Captured photos, each with its detection status and result | `ScanController` (auto-disposed with the scan screen) |
 | `CameraController` | the scan screen's `State` (a native resource tied to widget + app lifecycle) |
 | Search text, filters, form fields | `setState` |
 
@@ -148,13 +148,17 @@ sequenceDiagram
   participant Iso as Isolate
   participant API as FastAPI /predict
   participant Cart as Cart.fromDetections
-  Cam->>SC: photos (XFile)
-  SC->>Iso: build zip (entries stored, not deflated)
-  Iso-->>SC: bytes
-  SC->>API: POST multipart "images"=captured_images.zip
-  API->>API: YOLOv8 per image (imgsz 480, conf 0.20), sum class counts
-  API-->>SC: {"detections": {...}, "boxes": [...]}
-  SC->>Cart: counts + inventory
+  loop each photo, as soon as it is taken
+    Cam->>SC: photo (XFile)
+    SC->>Iso: build zip (entry stored, not deflated)
+    Iso-->>SC: bytes
+    SC->>API: POST multipart "images"=captured_images.zip
+    API->>API: YOLOv8 (imgsz 480, conf 0.20), count classes
+    API-->>SC: {"detections": {...}, "boxes": [...]}
+    SC-->>Cam: thumbnail shows the number of items found
+  end
+  Cam->>SC: Continue (waits for unfinished photos, re-sends failed ones)
+  SC->>Cart: counts added up + inventory
   Cart-->>SC: matched lines + unmatched labels
   SC-->>Cam: navigate to checkout for review
 ```
@@ -247,7 +251,7 @@ Optional. Without it the app runs normally; scanning explains that the server is
 ```bash
 cd "Flutter App"
 flutter analyze        # strict-casts, strict-raw-types, extra lints
-flutter test           # 85 tests
+flutter test           # 89 tests
 
 cd ../backend
 pip install pytest httpx && python -m pytest tests   # 11 contract tests, no model weights needed

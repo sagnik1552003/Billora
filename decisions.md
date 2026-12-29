@@ -621,6 +621,12 @@ silently dropped. No way to correct a wrong detection.
   grocery dataset — classes with < 100 labels dropped from the original 324 —
   served at `imgsz=480`, `conf=0.20`). The wire contract is unchanged.
 - The zip is built **in memory** in `Isolate.run`, entries stored without deflate.
+- **Each photo is sent as soon as it's taken** (revised December 2026; it used to
+  be one upload of every photo at the end). Detection overlaps with the time the
+  cashier spends framing the next photo. `ScanController` keeps a result or error
+  per photo; Continue waits for unfinished photos, re-sends only failed ones, and
+  adds the counts up with `DetectionResult.merge`. The `/predict` contract is the
+  same: a zip that now holds one photo.
 - Camera at `ResolutionPreset.medium` (~720×480) because the model resizes to 480 anyway.
 - Detection labels are matched by **normalised name** (lower-case alphanumerics),
   so `Butter_AmulLite` matches `Butter AmulLite`.
@@ -639,7 +645,8 @@ human review would be the real design flaw.
 #### Alternatives Considered
 - **On-device TFLite (YOLOv8n)** — offline and lower latency, but a much smaller
   model on hundreds of fine-grained grocery classes would lose accuracy; future work.
-- **One image per request** — simpler server, but N round trips on shop Wi-Fi.
+- **One upload with every photo** (the original design) — fewer round trips, but
+  nothing starts until the last photo, so the cashier waits for all of them.
 
 #### Tradeoffs
 **Benefits:** small app, retrainable model, human-in-the-loop billing.
@@ -655,10 +662,11 @@ and visible to the user, instead of a silent failure.
 What happens between image capture and billing?
 
 #### Interview Answer
-The cashier takes one or more photos; `ScanController` reads the bytes, an
-isolate packs them into a stored zip, and we POST it to the FastAPI server, which runs
-YOLOv8 on each image and returns per-class counts. Meanwhile inventory is
-loaded (usually already cached). `Cart.fromDetections` matches normalised
+The cashier takes one or more photos. As each one is taken, `ScanController`
+reads the bytes, an isolate packs them into a stored zip, and we POST it to the
+FastAPI server, which runs YOLOv8 and returns per-class counts, so early photos
+are usually done while later ones are being framed. Continue waits for any
+unfinished photos and adds the counts up. `Cart.fromDetections` matches normalised
 class names to inventory items, producing cart lines with quantities, and
 lists anything it couldn't match. The cashier reviews — fixes quantities,
 picks pack sizes, adds missed items — then picks a customer, confirms, and
@@ -773,7 +781,7 @@ costs and listed so they can be verified with DevTools.
 The hackathon repo had zero tests (only the template `Calculator` test in an unused package).
 
 #### Decision
-84 Flutter tests + 11 backend contract tests, chosen by *risk*, not coverage:
+89 Flutter tests + 11 backend contract tests, chosen by *risk*, not coverage:
 
 | Layer | Tests | Why this layer |
 |---|---|---|
@@ -1068,7 +1076,7 @@ Listed honestly, most important first.
 4. **Image decoding** — thumbnails decoded at `cacheWidth: 192`.
 5. **Hive reads** — each box is decoded whole on first read; a few hundred small JSON records cost milliseconds.
 
-**What I would profile first:** a release/profile build on a low-end Android phone, DevTools performance overlay while scrolling the khata list under the blurred nav bar (raster thread), then the timeline during "Identify" (UI isolate should stay idle while the zip is built in the background isolate), then the network panel for the upload size per photo.
+**What I would profile first:** a release/profile build on a low-end Android phone, DevTools performance overlay while scrolling the khata list under the blurred nav bar (raster thread), then the timeline while photos are being sent (UI isolate should stay idle while the zip is built in the background isolate), then the network panel for the upload size per photo.
 
 **Rebuild control:** `ref.watch(provider.select(...))` for totals and counts; derived `khataSummaryProvider` recomputes only when the customer list changes; stateless leaf widgets (`CartLineTile`, `CustomerTile`) with `const` constructors throughout; lists are lazily built slivers.
 

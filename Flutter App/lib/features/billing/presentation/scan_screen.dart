@@ -16,7 +16,8 @@ import '../../../core/widgets/glass/glass_surface.dart';
 import '../../../core/widgets/pressable.dart';
 import '../application/billing_controllers.dart';
 
-/// Capture photos of the counter → send to YOLOv8 → checkout.
+/// Capture photos of the counter → checkout. Each photo is sent to YOLOv8 as
+/// soon as it's taken; its thumbnail shows when the result is in.
 ///
 /// The [CameraController] is owned by this `State`, not by Riverpod: it's a
 /// native resource whose lifetime must follow the widget *and* the app
@@ -196,8 +197,8 @@ class _ScanScreenState extends ConsumerState<ScanScreen>
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (scan.error != null) ...[
-                          _ErrorBanner(message: messageFor(scan.error!)),
+                        if (scan.visibleError case final error?) ...[
+                          _ErrorBanner(message: messageFor(error)),
                           const SizedBox(height: Space.m),
                         ],
                         if (scan.photos.isNotEmpty) ...[
@@ -206,7 +207,7 @@ class _ScanScreenState extends ConsumerState<ScanScreen>
                           const SizedBox(height: Space.l),
                         ],
                         if (scan.isDetecting)
-                          _DetectingIndicator(count: scan.photos.length)
+                          _DetectingIndicator(count: scan.identifyingCount)
                         else
                           Row(
                             children: [
@@ -226,7 +227,7 @@ class _ScanScreenState extends ConsumerState<ScanScreen>
                                       foregroundColor: Colors.white),
                                   onPressed:
                                       scan.photos.isEmpty ? null : _detect,
-                                  child: const Text('Identify'),
+                                  child: const Text('Continue'),
                                 ),
                               ),
                             ],
@@ -342,7 +343,7 @@ class _Shutter extends StatelessWidget {
 class _Thumbnails extends ConsumerWidget {
   const _Thumbnails({required this.photos, required this.enabled});
 
-  final List<XFile> photos;
+  final List<ScanPhoto> photos;
   final bool enabled;
 
   @override
@@ -360,8 +361,13 @@ class _Thumbnails extends ConsumerWidget {
               borderRadius: BorderRadius.circular(Radii.s),
               // Decode at thumbnail size: a 720p JPEG decoded at full size
               // costs ~1.3 MB of image cache per thumbnail.
-              child: Image.file(File(photos[i].path),
+              child: Image.file(File(photos[i].file.path),
                   width: 64, height: 64, fit: BoxFit.cover, cacheWidth: 192),
+            ),
+            Positioned(
+              left: Space.xs,
+              bottom: Space.xs,
+              child: _PhotoStatus(photo: photos[i], number: i + 1),
             ),
             if (enabled)
               Positioned(
@@ -372,12 +378,63 @@ class _Thumbnails extends ConsumerWidget {
                   visualDensity: VisualDensity.compact,
                   iconSize: 14,
                   icon: const Icon(Icons.close_rounded),
-                  onPressed: () =>
-                      ref.read(scanControllerProvider.notifier).removePhoto(i),
+                  onPressed: () => ref
+                      .read(scanControllerProvider.notifier)
+                      .removePhoto(photos[i].id),
                 ),
               ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// Badge on a thumbnail: a spinner while the photo is being identified, then
+/// the number of items found, or an error icon.
+class _PhotoStatus extends StatelessWidget {
+  const _PhotoStatus({required this.photo, required this.number});
+
+  final ScanPhoto photo;
+  final int number;
+
+  @override
+  Widget build(BuildContext context) {
+    final found = photo.result?.totalObjects ?? 0;
+    final (String label, Widget child) = switch (photo) {
+      ScanPhoto(isIdentifying: true) => (
+          'Photo $number: identifying',
+          const SizedBox.square(
+            dimension: 14,
+            child:
+                CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+          ),
+        ),
+      ScanPhoto(error: _?) => (
+          'Photo $number: failed',
+          const Icon(Icons.error_outline_rounded,
+              color: Colors.white, size: 16),
+        ),
+      _ => (
+          'Photo $number: $found item${found == 1 ? '' : 's'} found',
+          Text(
+            '$found',
+            style: context.text.labelLarge?.copyWith(color: Colors.white),
+          ),
+        ),
+    };
+    return Semantics(
+      label: label,
+      excludeSemantics: true,
+      child: Container(
+        height: 24,
+        constraints: const BoxConstraints(minWidth: 24),
+        padding: const EdgeInsets.symmetric(horizontal: Space.xs),
+        decoration: BoxDecoration(
+          color: Colors.black87,
+          borderRadius: BorderRadius.circular(Radii.pill),
+        ),
+        child: Center(widthFactor: 1, child: child),
       ),
     );
   }
@@ -405,7 +462,9 @@ class _DetectingIndicator extends StatelessWidget {
             const SizedBox(width: Space.m),
             Flexible(
               child: Text(
-                'Identifying items in $count photo${count == 1 ? '' : 's'}…',
+                count == 0
+                    ? 'Preparing the bill…'
+                    : 'Identifying items in $count photo${count == 1 ? '' : 's'}…',
                 style: context.text.titleMedium,
               ),
             ),

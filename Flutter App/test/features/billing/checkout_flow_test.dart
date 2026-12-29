@@ -1,8 +1,6 @@
+import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:camera/camera.dart' show XFile;
-import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_test/flutter_test.dart';
 import 'package:billora/core/errors/app_exception.dart';
 import 'package:billora/features/billing/application/billing_controllers.dart';
 import 'package:billora/features/customers/application/customers_controller.dart';
@@ -10,6 +8,9 @@ import 'package:billora/features/customers/data/customer_repository.dart';
 import 'package:billora/features/inventory/data/inventory_repository.dart';
 import 'package:billora/features/object_detection/data/detection_repository.dart';
 import 'package:billora/features/object_detection/domain/detection_result.dart';
+import 'package:camera/camera.dart' show XFile;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
 
 import '../../helpers/fakes.dart';
 
@@ -17,13 +18,20 @@ class _FakeDetection implements DetectionRepository {
   _FakeDetection(this.result);
   DetectionResult result;
   AppException? error;
-  List<ImagePayload>? lastPayload;
+
+  /// File names of each request, in the order they were sent.
+  final requests = <List<String>>[];
+
+  /// Lets a test hold requests "in flight" to observe the waiting state.
+  Completer<void>? gate;
 
   @override
   Future<DetectionResult> detect(List<ImagePayload> images) async {
-    lastPayload = images;
-    if (error != null) throw error!;
-    return result;
+    requests.add([for (final image in images) image.fileName]);
+    final (response, failure, wait) = (result, error, gate);
+    if (wait != null) await wait.future;
+    if (failure != null) throw failure;
+    return response;
   }
 
   @override
@@ -58,19 +66,38 @@ void main() {
   XFile photo(String name) =>
       XFile.fromData(Uint8List.fromList([1, 2, 3]), path: '/tmp/$name');
 
-  test('scan → detect loads the cart and reports unmatched labels', () async {
+  test('each photo is sent as soon as it is taken, before Continue', () async {
+    final scan = container.read(scanControllerProvider.notifier)
+      ..addPhoto(photo('a.jpg'));
+    expect(container.read(scanControllerProvider).identifyingCount, 1);
+    await pumpEventQueue();
+
+    // The first photo is already identified when the second one is taken.
+    final first = container.read(scanControllerProvider).photos.single;
+    expect(first.result?.totalObjects, 3);
+
+    scan.addPhoto(photo('b.jpg'));
+    await pumpEventQueue();
+
+    // XFile.name splits on the host separator, so compare suffixes.
+    expect(detection.requests, [
+      [endsWith('a.jpg')],
+      [endsWith('b.jpg')],
+    ]);
+  });
+
+  test('scan → detect adds up the photos and reports unmatched labels',
+      () async {
     final scan = container.read(scanControllerProvider.notifier)
       ..addPhoto(photo('a.jpg'))
       ..addPhoto(photo('b.jpg'));
 
     expect(await scan.detect(), isTrue);
 
-    // XFile.name splits on the host separator, so compare suffixes.
-    expect(detection.lastPayload!.map((p) => p.fileName),
-        [endsWith('a.jpg'), endsWith('b.jpg')]);
+    expect(detection.requests, hasLength(2), reason: 'nothing is sent twice');
     final cart = container.read(cartControllerProvider);
     expect(cart.lines.single.item, parleG);
-    expect(cart.lines.single.quantity, 2);
+    expect(cart.lines.single.quantity, 4);
     expect(cart.unmatchedLabels, ['Rasna']);
     expect(container.read(scanControllerProvider).photos, isEmpty,
         reason: 'session reset after success');
@@ -88,6 +115,58 @@ void main() {
     expect(state.photos, hasLength(1));
     expect(state.error, isA<NetworkException>());
     expect(state.isDetecting, isFalse);
+  });
+
+  test('Continue waits for photos that are still being identified', () async {
+    detection.gate = Completer<void>();
+    final scan = container.read(scanControllerProvider.notifier)
+      ..addPhoto(photo('a.jpg'));
+    var finished = false;
+    final done = scan.detect().then((ok) {
+      finished = true;
+      return ok;
+    });
+
+    await pumpEventQueue();
+    expect(finished, isFalse);
+    expect(container.read(scanControllerProvider).isDetecting, isTrue);
+
+    detection.gate!.complete();
+    expect(await done, isTrue);
+  });
+
+  test('retrying re-sends only the photo that failed', () async {
+    final scan = container.read(scanControllerProvider.notifier);
+    detection.error = const NetworkException();
+    scan.addPhoto(photo('a.jpg'));
+    await pumpEventQueue();
+    expect(container.read(scanControllerProvider).visibleError,
+        isA<NetworkException>());
+
+    detection.error = null;
+    scan.addPhoto(photo('b.jpg'));
+    await pumpEventQueue();
+
+    expect(await scan.detect(), isTrue);
+    expect(detection.requests, [
+      [endsWith('a.jpg')],
+      [endsWith('b.jpg')],
+      [endsWith('a.jpg')],
+    ]);
+  });
+
+  test('a photo removed while being identified is not billed', () async {
+    detection.gate = Completer<void>();
+    final scan = container.read(scanControllerProvider.notifier)
+      ..addPhoto(photo('a.jpg'))
+      ..addPhoto(photo('b.jpg'));
+    await pumpEventQueue();
+    scan.removePhoto(container.read(scanControllerProvider).photos.first.id);
+    detection.gate!.complete();
+
+    expect(await scan.detect(), isTrue);
+    expect(
+        container.read(cartControllerProvider).lines.single.quantity, 2);
   });
 
   test('nothing recognised is an explained error, not an empty checkout',
