@@ -16,10 +16,15 @@ dependencies:
   go_router: ^14.6.2         # declarative routing, tab shell (ADR-005)
   hive: ^2.2.3               # on-device storage for customers + inventory (ADR-017)
   hive_flutter: ^1.1.0       # Hive.initFlutter: app-documents path on each platform
+  supabase_flutter: ^2.6.0   # accounts + cloud storage (ADR-019); see note below
   http: ^1.2.2               # detection API (was used but undeclared)
   camera: ^0.11.0+2          # item capture
   archive: ^3.6.1            # zip payload expected by the /predict contract
   url_launcher: ^6.3.0       # SMS due reminders
+
+  # supabase_flutter and its plugins are locked in pubspec.lock to the versions
+  # that build with this project's Gradle 7.6 / Android plugin 7.3. Upgrade the
+  # Android build files before running `flutter pub upgrade`.
 
 dev_dependencies:
   flutter_test:

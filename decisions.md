@@ -734,8 +734,8 @@ are resources rather than state: the camera controller lives in the widget
 | `flutter_riverpod` | **added** | State + DI (ADR-002) |
 | `go_router` | **added** | Stateful tab shell, full-screen flows (ADR-005). Maintained by the Flutter team. |
 | `http` | **declared** | Was imported but only available transitively — a latent build break |
-| `supabase_flutter` | **removed** (ADR-017) | Replaced by on-device storage; auth removed |
-| `hive`, `hive_flutter` | **added** (ADR-017) | On-device storage |
+| `supabase_flutter` | removed (ADR-017), **added back** (ADR-019) | Accounts and per-account cloud storage |
+| `hive`, `hive_flutter` | **added** (ADR-017) | On-device storage when Supabase isn't configured |
 | `camera` | kept | Capture |
 | `archive` | kept | Zip format required by the unchanged `/predict` contract |
 | `url_launcher` | kept | SMS reminders |
@@ -781,7 +781,7 @@ costs and listed so they can be verified with DevTools.
 The hackathon repo had zero tests (only the template `Calculator` test in an unused package).
 
 #### Decision
-89 Flutter tests + 11 backend contract tests, chosen by *risk*, not coverage:
+99 Flutter tests + 11 backend contract tests, chosen by *risk*, not coverage:
 
 | Layer | Tests | Why this layer |
 |---|---|---|
@@ -1007,6 +1007,68 @@ thread pool, with a lock around the model.
 
 ---
 
+### ADR-019 — Supabase again: accounts and per-account cloud data
+
+*Supersedes ADR-017 when Supabase is configured (December 2026). ADR-017's Hive storage is still used without it.*
+
+#### Context
+With data only on the phone there was no backup, no way to use another
+device, and no accounts. The first Supabase version (ADR-016) had sign-in, but
+every account saw the same rows because the tables had no owner.
+
+#### Decision
+- **Supabase Auth**, email and password, behind `AuthRepository`.
+- Two tables, `customers` and `inventory`, defined in `supabase/schema.sql`.
+  Rows keep the `{id, details}` shape, so the domain parsers are unchanged.
+- **Row Level Security isolates accounts.** `owner_id` defaults to `auth.uid()`
+  and one policy per table allows only `owner_id = auth.uid()`, for reads and
+  writes. The app never sends or filters by `owner_id`.
+- `SupabaseCustomerRepository` and `SupabaseInventoryRepository` implement the
+  existing interfaces (ADR-003), so controllers and screens didn't change.
+- **`SessionScope` swaps the whole `ProviderScope` when the account changes**,
+  so no cached khata, inventory or cart survives a sign-out.
+- Signed out, `BilloraApp` shows only `AuthScreen` and doesn't create the router.
+- Without the two Supabase settings the app runs as in ADR-017: no accounts,
+  data in Hive.
+
+#### Why?
+Security belongs in the database: a filter in the app protects nothing,
+because anyone can call the API with the publishable key from the APK.
+Swapping the scope is safer than clearing providers one by one, since Riverpod
+keeps the previous value during a reload, and a new provider is covered
+automatically.
+
+#### Alternatives Considered
+- **Hive as an offline cache with sync** — works offline, but needs a queue of
+  pending changes and conflict rules. Worth it once shops really need it.
+- **A router redirect to `/auth`** (ADR-005, ADR-016) — fine for access, but
+  leaves the previous account's providers alive.
+- **A column per field instead of JSONB** — better for queries and reports; the
+  app only ever loads whole lists, and JSONB keeps one parser for both stores.
+
+#### Tradeoffs
+**Benefits:** backup, several devices, private data per account.
+
+**Costs:** with Supabase, the khata needs a connection. Dues are still stored as
+absolute values, so two devices charging the same customer at once can lose an
+update (§6). Data already in Hive isn't uploaded.
+
+#### Consequences
+`supabase_flutter` is locked to 2.6.0, which builds with this project's Android
+Gradle setup.
+
+#### Interview Question
+How do you make sure one shop can't read another shop's khata?
+
+#### Interview Answer
+Postgres enforces it. Every row has an `owner_id` that the database fills in
+from the signed-in user's token, and a Row Level Security policy only allows
+rows where that id matches. The key in the app is public, so I assume someone
+will call the API directly; they still only get their own rows. On the phone,
+changing account replaces the whole provider scope, so nothing cached leaks.
+
+---
+
 ## 4. Rejected Alternatives
 
 | Alternative | Why not (short form) | ADR |
@@ -1042,7 +1104,7 @@ thread pool, with a lock around the model.
 
 Listed honestly, most important first.
 
-1. **No backup.** Since ADR-017 the khata exists only on the phone. Fix: export/import of the Hive boxes (file share or the user's cloud drive). Existing Supabase data also has to be exported and imported by hand.
+1. **No backup without Supabase, no offline use with it** (ADR-017, ADR-019). Without Supabase the khata exists only on the phone. Fix: export/import of the Hive boxes (file share or the user's cloud drive). Existing Supabase data also has to be exported and imported by hand.
 2. **Absolute due values.** `saveDue` stores an absolute amount. Harmless with one device; a ledger of signed entries would be needed before any sync is added.
 3. **Bills aren't persisted.** No `sales` box exists; the receipt lives in memory. This is why the dashboard has no revenue metrics.
 4. **Whole-box reads.** Customers and inventory are read in full. Fine for one shop's few hundred records.
@@ -1064,7 +1126,7 @@ Listed honestly, most important first.
 | `/predict` is unauthenticated | Medium | Upload cap (50 MB), max 20 images, per-image size cap (zip-bomb guard), non-image entries ignored | Add an API key or token check before exposing it beyond a trusted LAN. |
 | Photos sent over plain HTTP | Low on a shop LAN | — | HTTPS (reverse proxy) for any non-LAN deployment. |
 | `android/local.properties` committed (developer's local paths) | Info | Untracked + git-ignored | — |
-| Credentials handling in the app | — | No credentials since ADR-017; no secrets logged (all `print`s removed, `avoid_print` lint on) | — |
+| Credentials handling in the app | — | Supabase Auth handles passwords; the app never stores or logs them (ADR-019). No secrets logged (all `print`s removed, `avoid_print` lint on) | — |
 | SMS reminders | — | Opens the SMS app pre-filled; the shopkeeper sends it — no background sending, no SMS permission | — |
 
 ## 8. Performance Considerations
@@ -1142,7 +1204,7 @@ It's the test seam and the error-translation boundary. Interfaces have one imple
 `HttpDetectionRepository` POSTs `multipart/form-data` with a single `images` field containing a zip of photos to `/predict`; FastAPI returns `{"detections": {class: count}, "boxes": [...]}`. The contract is pinned by tests on both sides.
 
 **Why on-device storage? Which responsibilities belong where?**
-Hive keeps one shop's khata on its own phone: offline, no accounts, nothing to host (ADR-017; Supabase was used until October 2026). The FastAPI server exists only because inference needs Python and a GPU/CPU-heavy model. Flutter owns UI, validation, cart arithmetic and matching detections to the shop's own inventory.
+Supabase holds accounts and each account's khata and inventory (ADR-019). Without it, Hive keeps one shop's data on its own phone (ADR-017). The FastAPI server exists only because inference needs Python and a GPU/CPU-heavy model. Flutter owns UI, validation, cart arithmetic and matching detections to the shop's own inventory.
 
 **Why isn't everything handled by Flutter?**
 YOLOv8x doesn't fit on a budget phone, and keeping the model server-side means retraining doesn't need an app release.
@@ -1151,7 +1213,7 @@ YOLOv8x doesn't fit on a budget phone, and keeping the model server-side means r
 Already handled: SDK errors → `AppException` with a user-safe message and `isRetryable`; first-load failures show an error state with retry; refresh failures keep stale data and show a snackbar; writes roll back. Detection failures keep the captured photos so the cashier can retry.
 
 **How would authentication work end-to-end?**
-There is none since ADR-017: the data never leaves the phone. If sync were added, accounts would come back with it: a backend that scopes every record to the account (`owner_id` + RLS or equivalent), and the detection server checking the same token.
+Supabase Auth with email and password (ADR-019). The SDK stores and refreshes the session, and every table request carries its token, which Row Level Security checks. The detection server doesn't check it yet; that would be the next step before exposing it publicly.
 
 **How would you scale the backend?**
 Postgres: owner-scoped queries with indexes, pagination, a ledger table instead of absolute dues. Detection: put uvicorn behind HTTPS, batch images into one `model.predict` call, put inference on a GPU instance or a queue, and consider a smaller model (YOLOv8s/m) if accuracy holds.
@@ -1197,7 +1259,7 @@ Backup first, since a lost phone loses the khata. If users want multiple devices
 ### Scaling
 
 **What breaks first at 100,000 users?**
-Not the data layer (each phone holds its own shop) — the single-process detection server doing YOLOv8x on CPU, shared by every phone that scans.
+Not the data layer (small per-account lists, indexed by owner) — the single-process detection server doing YOLOv8x on CPU, shared by every phone that scans.
 
 **How would you redesign the backend?**
 Tables with `owner_id` + RLS; a `khata_entries` ledger (customer, signed amount, bill id, created_at) with dues as a view; a `sales` table; a Postgres function for charging a bill atomically; detection as a separately scaled service with authenticated requests.

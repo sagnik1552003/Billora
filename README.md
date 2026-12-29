@@ -1,9 +1,9 @@
 # Billora
 
 **A digital khata (credit ledger), inventory and camera-assisted billing app for small Indian shopkeepers.**
-Flutter + Riverpod on the client, data stored on the phone with Hive, and a FastAPI service running a YOLOv8 model for product recognition.
+Flutter + Riverpod on the client, Supabase for accounts and cloud storage (or Hive on the phone without it), and a FastAPI service running a YOLOv8 model for product recognition.
 
-Billora (originally **ShopEZ**) started as a 2024 hackathon project. In 2026 it was refactored into a maintainable application: feature-based architecture, typed data layer, explicit async state, a custom glass design system and a test suite. In October 2026 Supabase and sign-in were removed in favour of on-device storage (ADR-017). Every engineering decision — and what was deliberately *not* done — is recorded in **[`decisions.md`](decisions.md)**.
+Billora (originally **ShopEZ**) started as a 2024 hackathon project. In 2026 it was refactored into a maintainable application: feature-based architecture, typed data layer, explicit async state, a custom glass design system and a test suite. In October 2026 the original Supabase tables were replaced by on-device storage (ADR-017); in December 2026 Supabase came back with real accounts and per-account data (ADR-019). Every engineering decision — and what was deliberately *not* done — is recorded in **[`decisions.md`](decisions.md)**.
 
 ---
 
@@ -21,7 +21,7 @@ Neighbourhood shops in India run on *udhaar*: regular customers take goods on cr
 
 | Area | What it does |
 |---|---|
-| **Storage** | Everything is stored on the phone (Hive). No account, no sign-in, works offline; only scanning needs the detection server. |
+| **Accounts & storage** | Sign up and sign in with email and password. Customers and inventory are saved to the account in Supabase, and Row Level Security keeps each account's data private. Without Supabase configured, there's no sign-in and data stays on the phone (Hive). |
 | **Dashboard** | Outstanding khata total (animated), customers / settled ratio, average due, inventory count, "who owes the most" with proportional bars, and a dues-concentration insight. Only metrics the stored data supports — there is no sales history, so there are no time-based numbers. |
 | **Khata** | Search and filter customers, sorted by highest due. Record a payment (validated: can't exceed the due), add credit manually, send a pre-filled SMS reminder. Optimistic updates with rollback on failure. |
 | **Inventory** | Items priced per unit or by weight (multiple pack sizes). Name autocomplete from the detection model's catalogue, with a live indicator of whether the scanner will recognise the item. Swipe-to-delete with confirmation. |
@@ -42,7 +42,8 @@ flowchart TB
     APP --> DOM
     APP --> DATA
   end
-  DATA -- "hive" --> HV[("Hive boxes<br/>on the device")]
+  DATA -- "auth, tables" --> SB[("Supabase<br/>accounts + Postgres with RLS")]
+  DATA -- "without Supabase" --> HV[("Hive boxes<br/>on the device")]
   DATA -- "HTTP multipart (zip), GET /classes" --> FL["FastAPI /predict, /classes"]
   FL --> YOLO["YOLOv8 model"]
 ```
@@ -58,7 +59,8 @@ flowchart TB
 | App | Flutter 3.24, Dart 3.5 |
 | State / DI | flutter_riverpod 2.6 (hand-written `Notifier`/`AsyncNotifier`, no codegen) |
 | Navigation | go_router 14 |
-| Storage | Hive 2 (on-device boxes of JSON records, no adapters or codegen) |
+| Accounts + storage | Supabase (Auth, Postgres, Row Level Security) |
+| Storage without an account | Hive 2 (on-device boxes of JSON records, no adapters or codegen) |
 | Detection service | Python, FastAPI (uvicorn), Ultralytics YOLOv8 |
 | Model training | YOLOv8x fine-tuned on an Indian grocery dataset (notebooks in `Object Detection/`) |
 | Testing | flutter_test, `package:http/testing`, hand-written fakes; pytest for the detection API contract |
@@ -80,13 +82,15 @@ Flutter App/
 │   │   ├── utils/                    # strict JSON readers, ₹ formatting, validators
 │   │   └── widgets/                  # GlassSurface/GlassCard, sheets, state views, motion
 │   └── features/
+│       ├── auth/                     # sign in, create account, sign out (Supabase)
 │       ├── customers/                # khata: model, repository, controller, screens, SMS reminder
 │       ├── inventory/                # items with sealed Pricing, repository, controller, editor
 │       ├── object_detection/         # detection API client (detect + catalogue), DetectionResult
 │       ├── billing/                  # Cart, scan/cart/checkout controllers, camera & checkout UI
 │       └── dashboard/                # derived metrics and insights
-├── test/                             # 89 unit + widget tests (+ opt-in screenshot renderer)
+├── test/                             # 99 unit + widget tests (+ opt-in screenshot renderer)
 └── env/env.example.json              # configuration template
+supabase/schema.sql                   # cloud tables + Row Level Security
 backend/
 ├── server.py                         # FastAPI + YOLOv8 /predict and /classes
 ├── requirements.txt
@@ -191,16 +195,25 @@ sequenceDiagram
 - Flutter 3.24+ (Dart 3.5+)
 - Python 3.10+ for the detection service, plus the trained weights file (`best_2.pt`, not committed)
 
-### On-device storage
+### Supabase (accounts and cloud storage)
 
-Two Hive boxes, each mapping a generated string id to a JSON-encoded `details` object (the same shape as the old Supabase tables):
+1. Create a project at [supabase.com](https://supabase.com).
+2. In **SQL Editor**, run [`supabase/schema.sql`](supabase/schema.sql). It creates the `customers` and `inventory` tables and their security rules.
+3. Copy the project URL and the **publishable** key (`sb_publishable_...`) into `Flutter App/env/env.json`. Never put the secret key in the app: it ignores the security rules.
+4. For development, you can turn off **Confirm email** in the email sign-in settings, so new accounts can sign in immediately.
+
+Leave both values empty to run without accounts.
+
+### On-device storage (without Supabase)
+
+Two Hive boxes, each mapping a generated string id to a JSON-encoded `details` object (the same shape as the Supabase tables):
 
 | Box | `details` |
 |---|---|
 | `customers` | `{name, surname, number, due}` |
 | `inventory` | `{name, subText, price?, variants?: [{weight, price}]}` |
 
-The product catalogue (the old `newproducts` table) now comes from the detection server's `GET /classes`. Data lives only on the phone: uninstalling the app or clearing its data deletes the khata.
+The product catalogue (the old `newproducts` table) now comes from the detection server's `GET /classes`. Data in these boxes lives only on the phone: uninstalling the app or clearing its data deletes it. It isn't copied to an account if Supabase is configured later.
 
 ### Detection service
 
@@ -223,7 +236,7 @@ Interactive API docs, with a form for trying uploads, are at `http://localhost:5
 
 ```bash
 cd "Flutter App"
-cp env/env.example.json env/env.json   # optional: set DETECTION_API_URL for scanning
+cp env/env.example.json env/env.json   # then fill in the values
 flutter pub get
 flutter run --dart-define-from-file=env/env.json
 ```
@@ -235,8 +248,10 @@ flutter run --dart-define-from-file=env/env.json
 | Key | Example | Purpose |
 |---|---|---|
 | `DETECTION_API_URL` | `http://192.168.1.20:5000` | Detection service (`http://10.0.2.2:5000` from the Android emulator) |
+| `SUPABASE_URL` | `https://abcdefgh.supabase.co` | Supabase project. Empty = no accounts, data on the phone |
+| `SUPABASE_PUBLISHABLE_KEY` | `sb_publishable_...` | The project's publishable key |
 
-Optional. Without it the app runs normally; scanning explains that the server isn't configured and item-name suggestions are hidden.
+The detection URL is optional. Without it the app runs normally; scanning explains that the server isn't configured and item-name suggestions are hidden.
 
 **Detection service:**
 
@@ -251,7 +266,7 @@ Optional. Without it the app runs normally; scanning explains that the server is
 ```bash
 cd "Flutter App"
 flutter analyze        # strict-casts, strict-raw-types, extra lints
-flutter test           # 89 tests
+flutter test           # 99 tests
 
 cd ../backend
 pip install pytest httpx && python -m pytest tests   # 11 contract tests, no model weights needed

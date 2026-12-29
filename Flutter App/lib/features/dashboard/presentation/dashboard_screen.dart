@@ -10,6 +10,8 @@ import '../../../core/widgets/motion.dart';
 import '../../../core/widgets/page_header.dart';
 import '../../../core/widgets/responsive.dart';
 import '../../../core/widgets/state_views.dart';
+import '../../auth/data/auth_repository.dart';
+import '../../auth/presentation/account_sheet.dart';
 import '../../customers/application/customers_controller.dart';
 import '../../customers/presentation/customer_sheets.dart';
 import '../../inventory/application/inventory_controller.dart';
@@ -48,6 +50,15 @@ class DashboardScreen extends ConsumerWidget {
           SliverPageHeader(
             title: _greeting(DateTime.now()),
             subtitle: const Text('Here\'s your shop at a glance'),
+            trailing: [
+              // Only when Billora runs with accounts (Supabase configured).
+              if (ref.watch(currentUserProvider) != null)
+                GlassIconButton(
+                  icon: Icons.person_outline_rounded,
+                  tooltip: 'Account',
+                  onPressed: () => showAccountSheet(context),
+                ),
+            ],
           ),
           SliverPadding(
             padding: context.contentPadding,

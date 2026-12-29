@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:billora/core/errors/app_exception.dart';
+import 'package:billora/features/auth/data/auth_repository.dart';
+import 'package:billora/features/auth/domain/shopkeeper.dart';
 import 'package:billora/features/customers/data/customer_repository.dart';
 import 'package:billora/features/customers/domain/customer.dart';
 import 'package:billora/features/inventory/data/inventory_repository.dart';
@@ -94,6 +96,49 @@ class FakeInventoryRepository implements InventoryRepository {
       throw e;
     }
     items = items.where((i) => i.id != id).toList();
+  }
+}
+
+class FakeAuthRepository implements AuthRepository {
+  FakeAuthRepository({this.currentUser, this.confirmsByEmail = false});
+
+  @override
+  Shopkeeper? currentUser;
+
+  /// Mirrors the Supabase project setting "Confirm email".
+  bool confirmsByEmail;
+  AppException? failNext;
+  final _changes = StreamController<Shopkeeper?>.broadcast();
+
+  @override
+  Stream<Shopkeeper?> get userChanges => _changes.stream;
+
+  void setUser(Shopkeeper? user) {
+    currentUser = user;
+    _changes.add(user);
+  }
+
+  @override
+  Future<void> signIn({required String email, required String password}) async {
+    _throwIfAsked();
+    setUser(Shopkeeper(id: email, email: email));
+  }
+
+  @override
+  Future<bool> signUp({required String email, required String password}) async {
+    _throwIfAsked();
+    if (!confirmsByEmail) setUser(Shopkeeper(id: email, email: email));
+    return !confirmsByEmail;
+  }
+
+  @override
+  Future<void> signOut() async => setUser(null);
+
+  void _throwIfAsked() {
+    if (failNext case final e?) {
+      failNext = null;
+      throw e;
+    }
   }
 }
 

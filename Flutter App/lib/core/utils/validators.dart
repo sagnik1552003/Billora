@@ -8,6 +8,18 @@ abstract final class Validators {
     return null;
   }
 
+  /// Catches typos only; the confirmation email is the real check.
+  static String? email(String? value) {
+    final valid =
+        RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch((value ?? '').trim());
+    return valid ? null : 'Enter a valid email address';
+  }
+
+  /// Supabase's default minimum length.
+  static String? newPassword(String? value) => (value ?? '').length < 6
+      ? 'Use at least 6 characters'
+      : null;
+
   /// Indian mobile numbers: 10 digits, optional +91 / 0 prefix and spaces.
   static String? indianMobile(String? value) {
     final digits = normalizeIndianMobile(value ?? '');
