@@ -11,7 +11,7 @@ class ImagePayload {
   final Uint8List bytes;
 }
 
-/// Parsed response of the Flask `POST /predict` endpoint:
+/// Parsed response of the `POST /predict` endpoint:
 /// `{"detections": {"<class name>": <count>, ...}, "boxes": [[x1,y1,x2,y2], ...]}`.
 ///
 /// Counts are summed across all photos by the server, so photographing the

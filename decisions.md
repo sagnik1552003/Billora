@@ -44,7 +44,7 @@ Recorded *before* changing code so the "before" side of every decision is factua
 
 1. **Preserve behaviour and contracts, replace structure.** The Supabase tables
    (`customerpage`, `newitems`, `newproducts`, each with a JSONB `details`
-   column) and the Flask `POST /predict` multipart-zip contract are unchanged.
+   column) and the `POST /predict` multipart-zip contract are unchanged.
 2. **Every layer must pay rent.** A layer exists only if it isolates something
    that actually varies or needs testing (a backend, a parser, business rules).
 3. **Honest UI.** No invented metrics. The backend stores no sales history, so
@@ -70,7 +70,7 @@ Recorded *before* changing code so the "before" side of every decision is factua
 └───────────────┬───────────────────────────────────┬───────────────────┘
                 │ hive                               │ http (zip, /classes)
          ┌──────▼──────┐                     ┌───────▼────────┐
-         │ Hive boxes  │                     │ Flask /predict │
+         │ Hive boxes  │                     │ API  /predict  │
          │ (on device) │                     │    YOLOv8      │
          └─────────────┘                     └────────────────┘
 ```
@@ -617,7 +617,7 @@ lower-cased → matched against inventory keys that *weren't* lower-cased → it
 silently dropped. No way to correct a wrong detection.
 
 #### Decision
-- **Keep inference on the Flask server** (YOLOv8x fine-tuned on a cleaned Indian
+- **Keep inference on the server** (YOLOv8x fine-tuned on a cleaned Indian
   grocery dataset — classes with < 100 labels dropped from the original 324 —
   served at `imgsz=480`, `conf=0.20`). The wire contract is unchanged.
 - The zip is built **in memory** in `Isolate.run`, entries stored without deflate.
@@ -644,7 +644,7 @@ human review would be the real design flaw.
 #### Tradeoffs
 **Benefits:** small app, retrainable model, human-in-the-loop billing.
 
-**Costs:** the Flask host must be reachable (same network in the current
+**Costs:** the detection server must be reachable (same network in the current
 setup); latency = upload + inference on the server's hardware.
 
 #### Consequences
@@ -656,7 +656,7 @@ What happens between image capture and billing?
 
 #### Interview Answer
 The cashier takes one or more photos; `ScanController` reads the bytes, an
-isolate packs them into a stored zip, and we POST it to Flask, which runs
+isolate packs them into a stored zip, and we POST it to the FastAPI server, which runs
 YOLOv8 on each image and returns per-class counts. Meanwhile inventory is
 loaded (usually already cached). `Cart.fromDetections` matches normalised
 class names to inventory items, producing cart lines with quantities, and
@@ -729,7 +729,7 @@ are resources rather than state: the camera controller lives in the widget
 | `supabase_flutter` | **removed** (ADR-017) | Replaced by on-device storage; auth removed |
 | `hive`, `hive_flutter` | **added** (ADR-017) | On-device storage |
 | `camera` | kept | Capture |
-| `archive` | kept | Zip format required by the unchanged Flask contract |
+| `archive` | kept | Zip format required by the unchanged `/predict` contract |
 | `url_launcher` | kept | SMS reminders |
 | `google_fonts` | **removed** | Runtime font fetching; platform font used instead (ADR-009) |
 | `gal` | **removed** | Unused |
@@ -773,14 +773,14 @@ costs and listed so they can be verified with DevTools.
 The hackathon repo had zero tests (only the template `Calculator` test in an unused package).
 
 #### Decision
-84 Flutter tests + 6 backend contract tests, chosen by *risk*, not coverage:
+84 Flutter tests + 11 backend contract tests, chosen by *risk*, not coverage:
 
 | Layer | Tests | Why this layer |
 |---|---|---|
 | Pure domain (`formatters`, `validators`, `Customer`/`InventoryItem` parsing, `Cart`, `KhataSummary`) | unit | Money arithmetic and legacy-data parsing are where silent bugs cost a shopkeeper real money. |
 | Controllers via `ProviderContainer` + fake repositories | unit | Optimistic update/rollback, validation, cache sharing, refresh-failure behaviour — the async logic that was missing entirely. |
 | `scan → detect → cart → charge → bill` | unit (application-level integration) | The core business flow, end to end, with only the repositories faked. |
-| `HttpDetectionRepository` with `package:http/testing` `MockClient` | unit | Pins the Flask wire contract (field name, zip format, error mapping) on the client side. |
+| `HttpDetectionRepository` with `package:http/testing` `MockClient` | unit | Pins the detection API contract (field name, zip format, error mapping) on the client side. |
 | `backend/tests` with a stubbed YOLO | pytest | Pins the same contract server-side, including that STORED zip entries are accepted. |
 | `GlassSurface`, `ErrorState`, `CartLineTile`, `CustomersScreen` | widget | Blur policy, high-contrast fallback, retry visibility, callbacks, loading → data, search/filter, empty and error states. |
 | Palette contrast | unit | Turns "glass is readable" from an opinion into a check. It **failed** on first run (dark-mode muted text over the emerald glow was 3.1:1) and drove a palette fix; it also checks white text on the action gradients. |
@@ -894,7 +894,7 @@ adding sync anyone used.
   router redirect, no sign-out button. `AuthFailure` became
   `StorageException` (Hive errors are mapped by `guardStorage`).
 - The product catalogue (the `newproducts` table) now comes from the model
-  itself: `GET /classes` on the Flask server, read via
+  itself: `GET /classes` on the detection server, read via
   `DetectionRepository.fetchCatalog`.
 - `env/env.json` is now optional and only holds `DETECTION_API_URL`. The
   missing-config screen is gone; scanning explains the missing URL instead.
@@ -905,7 +905,7 @@ adding sync anyone used.
   SQL would bring a schema and migrations for no query we run.
 - **JSON strings, not TypeAdapters:** no `build_runner` (consistent with
   ADR-006), and the stored shape stays the documented `details` contract.
-- **Catalogue from Flask:** the model's class names are the ground truth for
+- **Catalogue from the detection server:** the model's class names are the ground truth for
   "will the scanner recognise this?". A separate table could drift.
 
 #### Alternatives Considered
@@ -940,6 +940,65 @@ change only. The cost is backup, which is the next feature.
 
 ---
 
+### ADR-018 — Detection service on FastAPI instead of Flask
+
+*Replaces the Flask server mentioned in ADR-011 and earlier (December 2026).*
+
+#### Context
+The detection server was three Flask routes run by Flask's development
+server. Request checks and response shapes were hand-written, and the only
+description of the API was a docstring.
+
+#### Decision
+- `backend/server.py` is a **FastAPI** app served by **uvicorn**, still started
+  with `python server.py` on port 5000.
+- **The wire contract is unchanged** (same routes, `images` field, response
+  bodies and status codes), so the Flutter app needed no changes. Exception
+  handlers keep the `{"error": ...}` shape, because FastAPI's default is
+  `{"detail": ...}`.
+- `/predict` is a plain `def` route, not `async def`. Inference is blocking
+  work; FastAPI runs `def` routes in a thread pool, so `/health` and
+  `/classes` still answer during a scan.
+- A lock lets one scan use the model at a time: a YOLO model isn't safe to
+  share between threads.
+- The 50 MB limit is a small middleware that checks `Content-Length` before
+  the body is read.
+- `BILLORA_DEBUG` is gone with the Werkzeug debugger it controlled.
+
+#### Why?
+Response models document and validate the contract in code, `/docs` gives a
+page for trying uploads without the app, and uvicorn replaces a development
+server. Speed was **not** a reason: nearly all the time is YOLO inference.
+
+#### Alternatives Considered
+- **Keep Flask** — worked, and is a fair choice for three routes; it would
+  have needed gunicorn/waitress and hand-written API docs.
+- **`async def` + `run_in_threadpool`** — the same behaviour with more code.
+
+#### Tradeoffs
+**Benefits:** typed responses, generated docs, a production-grade server.
+
+**Costs:** more dependencies (pydantic, uvicorn, python-multipart), and custom
+error handlers to keep the old error shape.
+
+#### Consequences
+The contract tests were ported to FastAPI's `TestClient`, with new cases for
+oversized uploads, too many images, a text field sent instead of a file, and
+unknown routes.
+
+#### Interview Question
+Why did you move from Flask to FastAPI, and did it make detection faster?
+
+#### Interview Answer
+Not faster: YOLO inference is the bottleneck and it's the same model. I moved
+for the contract: response models check what the server returns, and the docs
+page is generated from the same code. The detail that matters is that
+`/predict` is a normal function, not `async`. Inference blocks, so in an async
+route it would freeze every other request; as a `def` route it runs in a
+thread pool, with a lock around the model.
+
+---
+
 ## 4. Rejected Alternatives
 
 | Alternative | Why not (short form) | ADR |
@@ -962,7 +1021,7 @@ change only. The cost is backup, which is the next feature.
 
 ## 5. Known Tradeoffs
 
-1. **Server-side inference** — small app and retrainable model, at the cost of needing the Flask host reachable and paying upload latency.
+1. **Server-side inference** — small app and retrainable model, at the cost of needing the detection server reachable and paying upload latency.
 2. **Optimistic updates** — instant UI, at the cost of rollback code and a brief moment where the screen shows an unconfirmed value.
 3. **Skipping malformed rows** — the khata stays usable with legacy data, at the cost of silently hiding a bad row (logged only).
 4. **Interfaces with one implementation** — a test seam, at the cost of an extra file per repository.
@@ -980,11 +1039,11 @@ Listed honestly, most important first.
 3. **Bills aren't persisted.** No `sales` box exists; the receipt lives in memory. This is why the dashboard has no revenue metrics.
 4. **Whole-box reads.** Customers and inventory are read in full. Fine for one shop's few hundred records.
 5. **No data migration from Supabase.** ADR-017 starts with empty boxes.
-6. **Platform configuration not reviewed.** Android/iOS manifests were not edited in this refactor. Things to verify on a device: cleartext HTTP to the LAN Flask server (Android 9+ blocks it unless a network-security config allows it), camera permission strings, and the leftover `google-services.json` / application id `login.com.my_login_app`.
+6. **Platform configuration not reviewed.** Android/iOS manifests were not edited in this refactor. Things to verify on a device: cleartext HTTP to the LAN detection server (Android 9+ blocks it unless a network-security config allows it), camera permission strings, and the leftover `google-services.json` / application id `login.com.my_login_app`.
 7. **No device-level verification.** The refactor was validated with `flutter analyze`, 84 tests, backend contract tests, headless renders of every main screen in both themes, and a debug APK build — not by running against the real Supabase project or on a phone. The camera screen has no automated test and wasn't rendered. The ADR-017 storage change was likewise verified with `flutter analyze` and 85 tests (including the real Hive repositories in a temp directory), not on a phone.
 8. **Unmatched detections need a manual round-trip.** The checkout lists them, but there's no one-tap "add to inventory with this name and a price".
 9. **Detection boxes are discarded.** The server returns them; drawing them would let the cashier see what was detected.
-10. **Flask dev server, model loaded at import.** Single-process; fine for one counter.
+10. **One server process, model loaded at import.** Scans run one at a time (ADR-018); fine for one counter.
 
 ## 7. Security Considerations
 
@@ -993,8 +1052,8 @@ Listed honestly, most important first.
 | Supabase URL + **anon key hard-coded** in `lib/main.dart` since the first commit | Medium | Supabase removed from the app entirely (ADR-017) | The key is still in git history and still works against the project. **Export any data you need, then delete the Supabase project or rotate its keys.** |
 | Customer data (names, phone numbers, dues) stored on the phone | Low | Lives in the app's private storage; never leaves the device | Unencrypted Hive boxes: readable on a rooted phone or by anyone with the unlocked phone. An optional app lock / `HiveAesCipher` with a key in the platform keystore if that matters. |
 | Firebase `google-services.json` with an API key committed; Firebase not used by Dart code | Low | None (removing it could break the Gradle build if the plugin is applied — not verified) | Restrict the key to the Android app in Google Cloud, or remove Firebase config and plugin entirely. |
-| Flask `debug=True` bound to a LAN IP — **Werkzeug debugger = remote code execution** | High | `BILLORA_DEBUG` defaults to off | — |
-| Flask `/predict` is unauthenticated | Medium | Upload cap (50 MB), max 20 images, per-image size cap (zip-bomb guard), non-image entries ignored | Add an API key or token check before exposing it beyond a trusted LAN. |
+| Flask `debug=True` bound to a LAN IP — **Werkzeug debugger = remote code execution** | High | Debugger removed with Flask (ADR-018) | — |
+| `/predict` is unauthenticated | Medium | Upload cap (50 MB), max 20 images, per-image size cap (zip-bomb guard), non-image entries ignored | Add an API key or token check before exposing it beyond a trusted LAN. |
 | Photos sent over plain HTTP | Low on a shop LAN | — | HTTPS (reverse proxy) for any non-LAN deployment. |
 | `android/local.properties` committed (developer's local paths) | Info | Untracked + git-ignored | — |
 | Credentials handling in the app | — | No credentials since ADR-017; no secrets logged (all `print`s removed, `avoid_print` lint on) | — |
@@ -1035,7 +1094,7 @@ Pure rules in domain classes (`Cart` arithmetic, `KhataSummary`, `InventoryItem.
 Because the old code did that and it meant: parsing duplicated three times, errors swallowed, and no way to test a screen without a live backend. Now widgets call `ref.read(customersControllerProvider.notifier).recordPayment(...)` and render `AsyncValue`s.
 
 **How does data flow through the app?**
-Widget → controller method → repository → Supabase/Flask; the result updates the controller's state; every widget `watch`ing that provider (or a derived one) rebuilds. See the payment sequence diagram in the README.
+Widget → controller method → repository → Hive/detection API; the result updates the controller's state; every widget `watch`ing that provider (or a derived one) rebuilds. See the payment sequence diagram in the README.
 
 **How would you scale this architecture?**
 Add an offline layer inside repositories (local DB as source of truth + outbox), move to Riverpod codegen once providers multiply, split features into packages if teams own them, and add an integration-test target per feature.
@@ -1071,11 +1130,11 @@ Today: in-memory, session-long (keep-alive providers), invalidated on user chang
 **Why the repository pattern?**
 It's the test seam and the error-translation boundary. Interfaces have one implementation each, which is fine — their job is testability, not swapping vendors.
 
-**How does Flutter communicate with Flask?**
-`HttpDetectionRepository` POSTs `multipart/form-data` with a single `images` field containing a zip of photos to `/predict`; Flask returns `{"detections": {class: count}, "boxes": [...]}`. The contract is pinned by tests on both sides.
+**How does Flutter communicate with the detection server?**
+`HttpDetectionRepository` POSTs `multipart/form-data` with a single `images` field containing a zip of photos to `/predict`; FastAPI returns `{"detections": {class: count}, "boxes": [...]}`. The contract is pinned by tests on both sides.
 
 **Why on-device storage? Which responsibilities belong where?**
-Hive keeps one shop's khata on its own phone: offline, no accounts, nothing to host (ADR-017; Supabase was used until October 2026). Flask exists only because inference needs Python and a GPU/CPU-heavy model. Flutter owns UI, validation, cart arithmetic and matching detections to the shop's own inventory.
+Hive keeps one shop's khata on its own phone: offline, no accounts, nothing to host (ADR-017; Supabase was used until October 2026). The FastAPI server exists only because inference needs Python and a GPU/CPU-heavy model. Flutter owns UI, validation, cart arithmetic and matching detections to the shop's own inventory.
 
 **Why isn't everything handled by Flutter?**
 YOLOv8x doesn't fit on a budget phone, and keeping the model server-side means retraining doesn't need an app release.
@@ -1084,15 +1143,15 @@ YOLOv8x doesn't fit on a budget phone, and keeping the model server-side means r
 Already handled: SDK errors → `AppException` with a user-safe message and `isRetryable`; first-load failures show an error state with retry; refresh failures keep stale data and show a snackbar; writes roll back. Detection failures keep the captured photos so the cashier can retry.
 
 **How would authentication work end-to-end?**
-There is none since ADR-017: the data never leaves the phone. If sync were added, accounts would come back with it: a backend that scopes every record to the account (`owner_id` + RLS or equivalent), and Flask checking the same token.
+There is none since ADR-017: the data never leaves the phone. If sync were added, accounts would come back with it: a backend that scopes every record to the account (`owner_id` + RLS or equivalent), and the detection server checking the same token.
 
 **How would you scale the backend?**
-Postgres: owner-scoped queries with indexes, pagination, a ledger table instead of absolute dues. Detection: run Flask under gunicorn behind HTTPS, batch images into one `model.predict` call, put inference on a GPU instance or a queue, and consider a smaller model (YOLOv8s/m) if accuracy holds.
+Postgres: owner-scoped queries with indexes, pagination, a ledger table instead of absolute dues. Detection: put uvicorn behind HTTPS, batch images into one `model.predict` call, put inference on a GPU instance or a queue, and consider a smaller model (YOLOv8s/m) if accuracy holds.
 
 ### Computer Vision
 
 **How does YOLOv8 fit into billing? Where does inference happen?**
-On the Flask server. Photos → zip → `/predict` → per-class counts → `Cart.fromDetections` matches normalised class names to inventory → the cashier reviews → charge.
+On the FastAPI server. Photos → zip → `/predict` → per-class counts → `Cart.fromDetections` matches normalised class names to inventory → the cashier reviews → charge.
 
 **What happens between capture and billing?** See ADR-011's interview answer.
 
@@ -1122,7 +1181,7 @@ Backup first, since a lost phone loses the khata. If users want multiple devices
 
 ### Testing
 
-**What did you test and why?** See ADR-015: money arithmetic, legacy parsing, controller async behaviour, the end-to-end billing flow, the Flask contract on both sides, key widgets and contrast.
+**What did you test and why?** See ADR-015: money arithmetic, legacy parsing, controller async behaviour, the end-to-end billing flow, the detection API contract on both sides, key widgets and contrast.
 
 **How would you test async state?**
 `ProviderContainer` with overridden repositories; read `.future` to await the first load; hold a fake's `Completer` to observe `AsyncLoading`; start a mutation without awaiting to assert the optimistic value, then await it to assert rollback.
@@ -1130,7 +1189,7 @@ Backup first, since a lost phone loses the khata. If users want multiple devices
 ### Scaling
 
 **What breaks first at 100,000 users?**
-Not the data layer (each phone holds its own shop) — the single-process Flask server doing YOLOv8x on CPU, shared by every phone that scans.
+Not the data layer (each phone holds its own shop) — the single-process detection server doing YOLOv8x on CPU, shared by every phone that scans.
 
 **How would you redesign the backend?**
 Tables with `owner_id` + RLS; a `khata_entries` ledger (customer, signed amount, bill id, created_at) with dues as a view; a `sales` table; a Postgres function for charging a bill atomically; detection as a separately scaled service with authenticated requests.

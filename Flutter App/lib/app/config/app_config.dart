@@ -12,7 +12,7 @@ class AppConfig {
         detectionApiUrl: String.fromEnvironment('DETECTION_API_URL'),
       );
 
-  /// Base URL of the Flask YOLOv8 service, e.g. `http://192.168.1.20:5000`.
+  /// Base URL of the YOLOv8 detection service, e.g. `http://192.168.1.20:5000`.
   /// Empty when not configured.
   final String detectionApiUrl;
 }

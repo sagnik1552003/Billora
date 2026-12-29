@@ -1,7 +1,7 @@
 /// Small, strict readers for untyped JSON (`Map<String, Object?>`).
 ///
 /// The analyzer runs with `strict-casts`, so every value coming out of a
-/// stored record or Flask response is converted here exactly once, with a
+/// stored record or detection response is converted here exactly once, with a
 /// [FormatException] that names the offending field instead of a
 /// `type 'int' is not a subtype of type 'double'` crash deep in a widget.
 library;

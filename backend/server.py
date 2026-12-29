@@ -1,38 +1,42 @@
-"""Billora detection service: YOLOv8 inference behind a tiny Flask API.
+"""Billora detection service: YOLOv8 inference behind a small FastAPI app.
 
-Contract (unchanged from the hackathon version, relied on by the Flutter app):
+Contract (unchanged since the hackathon, relied on by the Flutter app):
 
     POST /predict
       multipart/form-data, one file field named "images" containing a .zip
       of .png/.jpg/.jpeg/.webp images.
     200 -> {"detections": {"<class name>": <count>, ...},
             "boxes": [[x1, y1, x2, y2], ...]}
-    400 -> {"error": "<reason>"}
+    4xx -> {"error": "<reason>"}
 
     GET /classes
     200 -> {"classes": ["<class name>", ...]}   (feeds the app's item-name
            suggestions; replaced the Supabase `newproducts` table)
 
-Changes in the 2026 refactor are operational only (see decisions.md §7):
-configuration from environment variables, the Werkzeug debugger off by
-default, and limits on upload size / zip contents.
+    GET /health
+    200 -> {"status": "ok", "classes": <number of classes>}
+
+Interactive API docs are served at /docs. Why FastAPI: decisions.md, ADR-018.
 """
 
 import io
 import os
+import threading
 import zipfile
 
 import numpy as np
-from flask import Flask, jsonify, request
+import uvicorn
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from PIL import Image
+from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from ultralytics import YOLO
 
 MODEL_PATH = os.environ.get("BILLORA_MODEL_PATH", "best_2.pt")
 HOST = os.environ.get("BILLORA_HOST", "0.0.0.0")
 PORT = int(os.environ.get("BILLORA_PORT", "5000"))
-# The interactive Werkzeug debugger allows arbitrary code execution for
-# anyone who can reach the port. Never enable it on a shared network.
-DEBUG = os.environ.get("BILLORA_DEBUG", "0") == "1"
 # Writing annotated images to runs/ on every request costs disk and latency.
 SAVE_PREDICTIONS = os.environ.get("BILLORA_SAVE_PREDICTIONS", "0") == "1"
 
@@ -44,34 +48,86 @@ MAX_IMAGES = 20  # per request
 MAX_IMAGE_BYTES = 20 * 1024 * 1024  # per uncompressed image (zip-bomb guard)
 
 model = YOLO(MODEL_PATH)
+# FastAPI runs `def` routes in a thread pool, but one YOLO model must not be
+# used by two threads at once, so scans take turns.
+model_lock = threading.Lock()
 
-app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+
+# ─── Response shapes (validated by FastAPI and shown at /docs) ──────────────
 
 
-@app.get("/health")
+class HealthResponse(BaseModel):
+    status: str
+    classes: int
+
+
+class ClassesResponse(BaseModel):
+    classes: list[str]
+
+
+class PredictResponse(BaseModel):
+    detections: dict[str, int]
+    boxes: list[list[float]]
+
+
+class ErrorResponse(BaseModel):
+    error: str
+
+
+app = FastAPI(title="Billora detection service")
+
+
+# ─── Errors: the app reads {"error": ...}, FastAPI's default is {"detail": ...}
+
+
+@app.exception_handler(StarletteHTTPException)
+def http_error(_: Request, exc: StarletteHTTPException):
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+
+
+@app.exception_handler(RequestValidationError)
+def invalid_request(_: Request, __: RequestValidationError):
+    # The only validated input is the "images" file field, so it was missing.
+    return JSONResponse({"error": "No image files found in request"}, status_code=400)
+
+
+@app.middleware("http")
+async def limit_upload_size(request: Request, call_next):
+    """Reject oversized uploads before any of the body is read."""
+    if request.method == "POST":
+        length = request.headers.get("content-length", "")
+        if not length.isdigit():
+            return JSONResponse({"error": "Content-Length is required"}, status_code=411)
+        if int(length) > MAX_UPLOAD_BYTES:
+            return JSONResponse({"error": "Upload too large"}, status_code=413)
+    return await call_next(request)
+
+
+# ─── Routes ─────────────────────────────────────────────────────────────────
+
+
+@app.get("/health", response_model=HealthResponse)
 def health():
-    return jsonify({"status": "ok", "classes": len(model.names)})
+    return {"status": "ok", "classes": len(model.names)}
 
 
-@app.get("/classes")
+@app.get("/classes", response_model=ClassesResponse)
 def classes():
-    return jsonify({"classes": sorted(model.names.values(), key=str.lower)})
+    return {"classes": sorted(model.names.values(), key=str.lower)}
 
 
-@app.post("/predict")
-def predict():
-    if "images" not in request.files:
-        return jsonify({"error": "No image files found in request"}), 400
-
-    file = request.files["images"]
-    if not file:
-        return jsonify({"error": "No file uploaded"}), 400
-
+# A plain `def`, not `async def`: inference is blocking CPU/GPU work, and in an
+# async route it would freeze every other request (including /health).
+@app.post(
+    "/predict",
+    response_model=PredictResponse,
+    responses={code: {"model": ErrorResponse} for code in (400, 411, 413)},
+)
+def predict(images: UploadFile = File(description="A .zip of product photos")):
     try:
-        archive = zipfile.ZipFile(io.BytesIO(file.read()))
+        archive = zipfile.ZipFile(io.BytesIO(images.file.read()))
     except zipfile.BadZipFile:
-        return jsonify({"error": "Upload is not a valid zip file"}), 400
+        raise HTTPException(400, "Upload is not a valid zip file")
 
     entries = [
         info
@@ -79,15 +135,14 @@ def predict():
         if not info.is_dir() and info.filename.lower().endswith(IMAGE_EXTENSIONS)
     ]
     if not entries:
-        return jsonify({"error": "Zip contains no images"}), 400
+        raise HTTPException(400, "Zip contains no images")
     if len(entries) > MAX_IMAGES:
-        return jsonify({"error": f"Too many images (max {MAX_IMAGES})"}), 400
+        raise HTTPException(400, f"Too many images (max {MAX_IMAGES})")
     if any(info.file_size > MAX_IMAGE_BYTES for info in entries):
-        return jsonify({"error": "An image in the zip is too large"}), 400
+        raise HTTPException(400, "An image in the zip is too large")
 
-    detection_map = {}
-    result_data = []
-    names = model.names
+    counts = {}
+    boxes = []
 
     with archive:
         for info in entries:
@@ -96,28 +151,23 @@ def predict():
                 if image.mode != "RGB":
                     image = image.convert("RGB")
 
+            with model_lock:
                 results = model.predict(
                     image, save=SAVE_PREDICTIONS, conf=CONFIDENCE, imgsz=IMAGE_SIZE, verbose=False
                 )
 
-                for r in results:
-                    for c in r.boxes.cls:
-                        class_name = names[int(c)]
-                        detection_map[class_name] = detection_map.get(class_name, 0) + 1
+            for r in results:
+                for c in r.boxes.cls:
+                    name = model.names[int(c)]
+                    counts[name] = counts.get(name, 0) + 1
 
-                    for box in r.boxes.xyxy.cpu().numpy():
-                        if not np.isnan(box).any():
-                            result_data.append(box.tolist())
+                for box in r.boxes.xyxy.cpu().numpy():
+                    if not np.isnan(box).any():
+                        boxes.append(box.tolist())
 
-    return jsonify({"detections": detection_map, "boxes": result_data})
-
-
-@app.errorhandler(413)
-def too_large(_):
-    return jsonify({"error": "Upload too large"}), 413
+    # Sorted so the cart always lists the same products in the same order.
+    return {"detections": dict(sorted(counts.items())), "boxes": boxes}
 
 
 if __name__ == "__main__":
-    # Development server. For anything beyond a single shop counter, run
-    # behind a WSGI server, e.g.: gunicorn -w 1 -b 0.0.0.0:5000 server:app
-    app.run(host=HOST, port=PORT, debug=DEBUG)
+    uvicorn.run(app, host=HOST, port=PORT)

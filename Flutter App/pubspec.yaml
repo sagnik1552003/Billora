@@ -16,9 +16,9 @@ dependencies:
   go_router: ^14.6.2         # declarative routing, tab shell (ADR-005)
   hive: ^2.2.3               # on-device storage for customers + inventory (ADR-017)
   hive_flutter: ^1.1.0       # Hive.initFlutter: app-documents path on each platform
-  http: ^1.2.2               # Flask detection API (was used but undeclared)
+  http: ^1.2.2               # detection API (was used but undeclared)
   camera: ^0.11.0+2          # item capture
-  archive: ^3.6.1            # zip payload expected by the Flask /predict contract
+  archive: ^3.6.1            # zip payload expected by the /predict contract
   url_launcher: ^6.3.0       # SMS due reminders
 
 dev_dependencies:

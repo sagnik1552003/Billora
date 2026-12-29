@@ -2,14 +2,14 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
-import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 import 'package:billora/core/errors/app_exception.dart';
 import 'package:billora/features/object_detection/data/detection_repository.dart';
 import 'package:billora/features/object_detection/domain/detection_result.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
-/// Pins the wire contract with the (unchanged) Flask server.
+/// Pins the wire contract with the (unchanged) detection server.
 void main() {
   final images = [
     ImagePayload(
@@ -60,7 +60,7 @@ void main() {
     expect(archive.files.first.compressionType, ArchiveFile.STORE);
   });
 
-  test('a server error surfaces the Flask error message', () async {
+  test('a server error surfaces the message from the server', () async {
     final repo = repoWith((_) async => http.Response(
         jsonEncode({'error': 'No image files found in request'}), 400));
     await expectLater(

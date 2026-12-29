@@ -1,7 +1,7 @@
 # Billora
 
 **A digital khata (credit ledger), inventory and camera-assisted billing app for small Indian shopkeepers.**
-Flutter + Riverpod on the client, data stored on the phone with Hive, and a Flask service running a YOLOv8 model for product recognition.
+Flutter + Riverpod on the client, data stored on the phone with Hive, and a FastAPI service running a YOLOv8 model for product recognition.
 
 Billora (originally **ShopEZ**) started as a 2024 hackathon project. In 2026 it was refactored into a maintainable application: feature-based architecture, typed data layer, explicit async state, a custom glass design system and a test suite. In October 2026 Supabase and sign-in were removed in favour of on-device storage (ADR-017). Every engineering decision — and what was deliberately *not* done — is recorded in **[`decisions.md`](decisions.md)**.
 
@@ -43,7 +43,7 @@ flowchart TB
     APP --> DATA
   end
   DATA -- "hive" --> HV[("Hive boxes<br/>on the device")]
-  DATA -- "HTTP multipart (zip), GET /classes" --> FL["Flask /predict, /classes"]
+  DATA -- "HTTP multipart (zip), GET /classes" --> FL["FastAPI /predict, /classes"]
   FL --> YOLO["YOLOv8 model"]
 ```
 
@@ -59,9 +59,9 @@ flowchart TB
 | State / DI | flutter_riverpod 2.6 (hand-written `Notifier`/`AsyncNotifier`, no codegen) |
 | Navigation | go_router 14 |
 | Storage | Hive 2 (on-device boxes of JSON records, no adapters or codegen) |
-| Detection service | Python, Flask, Ultralytics YOLOv8 |
+| Detection service | Python, FastAPI (uvicorn), Ultralytics YOLOv8 |
 | Model training | YOLOv8x fine-tuned on an Indian grocery dataset (notebooks in `Object Detection/`) |
-| Testing | flutter_test, `package:http/testing`, hand-written fakes; pytest for the Flask contract |
+| Testing | flutter_test, `package:http/testing`, hand-written fakes; pytest for the detection API contract |
 
 ## Project Structure
 
@@ -82,13 +82,13 @@ Flutter App/
 │   └── features/
 │       ├── customers/                # khata: model, repository, controller, screens, SMS reminder
 │       ├── inventory/                # items with sealed Pricing, repository, controller, editor
-│       ├── object_detection/         # Flask client (detect + catalogue), DetectionResult
+│       ├── object_detection/         # detection API client (detect + catalogue), DetectionResult
 │       ├── billing/                  # Cart, scan/cart/checkout controllers, camera & checkout UI
 │       └── dashboard/                # derived metrics and insights
 ├── test/                             # 85 unit + widget tests (+ opt-in screenshot renderer)
 └── env/env.example.json              # configuration template
 backend/
-├── server.py                         # Flask + YOLOv8 /predict and /classes
+├── server.py                         # FastAPI + YOLOv8 /predict and /classes
 ├── requirements.txt
 ├── tests/test_predict_contract.py    # API contract tests (stubbed model)
 └── samples/sample_images.zip         # real counter photos for manual testing
@@ -146,7 +146,7 @@ sequenceDiagram
   participant Cam as ScanScreen (camera)
   participant SC as ScanController
   participant Iso as Isolate
-  participant API as Flask /predict
+  participant API as FastAPI /predict
   participant Cart as Cart.fromDetections
   Cam->>SC: photos (XFile)
   SC->>Iso: build zip (entries stored, not deflated)
@@ -213,6 +213,8 @@ The phone and the server must be on the same network; use the machine's LAN IP i
 curl -F "images=@samples/sample_images.zip" http://localhost:5000/predict
 ```
 
+Interactive API docs, with a form for trying uploads, are at `http://localhost:5000/docs`.
+
 ### Flutter app
 
 ```bash
@@ -228,7 +230,7 @@ flutter run --dart-define-from-file=env/env.json
 
 | Key | Example | Purpose |
 |---|---|---|
-| `DETECTION_API_URL` | `http://192.168.1.20:5000` | Flask detection service (`http://10.0.2.2:5000` from the Android emulator) |
+| `DETECTION_API_URL` | `http://192.168.1.20:5000` | Detection service (`http://10.0.2.2:5000` from the Android emulator) |
 
 Optional. Without it the app runs normally; scanning explains that the server isn't configured and item-name suggestions are hidden.
 
@@ -238,7 +240,6 @@ Optional. Without it the app runs normally; scanning explains that the server is
 |---|---|---|
 | `BILLORA_MODEL_PATH` | `best_2.pt` | YOLOv8 weights |
 | `BILLORA_HOST` / `BILLORA_PORT` | `0.0.0.0` / `5000` | Bind address |
-| `BILLORA_DEBUG` | `0` | Werkzeug debugger — never enable on a shared network |
 | `BILLORA_SAVE_PREDICTIONS` | `0` | Save annotated images to `runs/` |
 
 ## Testing
@@ -249,7 +250,7 @@ flutter analyze        # strict-casts, strict-raw-types, extra lints
 flutter test           # 85 tests
 
 cd ../backend
-pip install pytest && pytest tests   # 7 contract tests, no model weights needed
+pip install pytest httpx && python -m pytest tests   # 11 contract tests, no model weights needed
 ```
 
 What's covered (details in ADR-015):

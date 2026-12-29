@@ -19,7 +19,7 @@ abstract interface class DetectionRepository {
   Future<List<String>> fetchCatalog();
 }
 
-/// Client for the Flask inference service.
+/// Client for the FastAPI inference service.
 ///
 /// Wire contract (unchanged from the hackathon server): `multipart/form-data`
 /// POST to `/predict` with one file field named `images` containing a zip of
